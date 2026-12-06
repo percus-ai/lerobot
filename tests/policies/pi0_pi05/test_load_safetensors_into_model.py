@@ -80,3 +80,45 @@ def test_shape_mismatch_is_an_error(tmp_path):
     save_file(saved, str(path))
     with pytest.raises(RuntimeError, match="size mismatch"):
         load_safetensors_into_model(path, _Tiny(), map_key=lambda name: name)
+
+
+class _TinyPolicy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = _Tiny()
+
+
+def test_load_pretrained_state_dict_casts_on_cpu_and_matches_load_state_dict(tmp_path):
+    # π0 / π0.5 の from_pretrained が通る経路。float32 で保存した重みを、一部が bfloat16 のモデルに載せる。
+    from lerobot.policies.pretrained import load_pretrained_state_dict
+
+    saved = _saved(3)
+    stored = dict(saved)
+    stored["old_name.weight"] = stored.pop("fp.weight")   # fix_keys が直す名前 ("model." 接頭辞なしで保存)
+    stored["dropped.weight"] = torch.randn(2)             # fix_keys が捨てるキー
+    save_file(stored, str(tmp_path / "model.safetensors"))
+
+    seen_values = []
+
+    def fix_keys(state_dict):
+        out = {}
+        for key, value in state_dict.items():
+            seen_values.append(value)
+            if key == "dropped.weight":
+                continue
+            out[key.replace("old_name.", "fp.")] = value
+        return out
+
+    reference = _TinyPolicy()
+    reference.load_state_dict({f"model.{k}": v for k, v in saved.items()})
+    policy = _TinyPolicy()
+    load_pretrained_state_dict(policy, tmp_path, fix_keys=fix_keys)
+
+    assert seen_values and all(value is None for value in seen_values)   # 名前だけで呼ばれる
+    for key, ref in reference.state_dict().items():
+        got = policy.state_dict()[key]
+        assert got.dtype == ref.dtype, key
+        if got.dtype == torch.bfloat16:
+            assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), key
+        else:
+            assert torch.equal(got, ref), key

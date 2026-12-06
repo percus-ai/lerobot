@@ -43,7 +43,6 @@ else:
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.pi0.configuration_pi0 import PI0Config
 from lerobot.policies.pretrained import PreTrainedPolicy, T
-from lerobot.policies.utils import load_safetensors_into_model
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.constants import (
     ACTION,
@@ -964,74 +963,23 @@ class PI0Policy(PreTrainedPolicy):
         # Check if dataset_stats were provided in kwargs
         model = cls(config, **kwargs)
 
-        # Now manually load and remap the state dict
-        try:
-            # Try to load the pytorch_model.bin or model.safetensors file
-            print(f"Loading model from: {pretrained_name_or_path}")
-            try:
-                from transformers.utils import cached_file
+        # 重みを読む。読めない / キーが合わないときは例外 (未学習の重みのまま返さない)。
+        # 結合重みで片方しか保存されないキーだけ許す (load_pretrained_state_dict)
+        from lerobot.policies.pretrained import load_pretrained_state_dict
 
-                # Try safetensors first
-                resolved_file = cached_file(
-                    pretrained_name_or_path,
-                    "model.safetensors",
-                    cache_dir=kwargs.get("cache_dir"),
-                    force_download=kwargs.get("force_download", False),
-                    resume_download=kwargs.get("resume_download"),
-                    proxies=kwargs.get("proxies"),
-                    use_auth_token=kwargs.get("use_auth_token"),
-                    revision=kwargs.get("revision"),
-                    local_files_only=kwargs.get("local_files_only", False),
-                )
-            except Exception as e:
-                print(f"Could not load state dict from remote files: {e}")
-                print("Returning model without loading pretrained weights")
-                return model
-
-            def _model_key(name: str) -> str | None:
-                # ファイル内の名前 → モデルの state_dict のキー(_fix_pytorch_state_dict_keys の
-                # 名前変換と "model." 接頭辞の付加を 1 本ずつ適用する)
-                fixed = model._fix_pytorch_state_dict_keys({name: None}, model.config)
-                if not fixed:
-                    return None
-                key = next(iter(fixed))
-                return key if key.startswith("model.") else f"model.{key}"
-
-            # テンソル単位で読み、CPU 上でモデル側の dtype(推論では bfloat16)に変換してから直接写す。
-            # 全体を float32 で展開せず、GPU へは変換後の値だけが渡る(読み込み中の CUDA OOM 対策)。
-            # strict で足りない / 余るキーがあれば、写し終えたあとに RuntimeError(下の except で報告)
-            missing_keys, unexpected_keys = load_safetensors_into_model(
-                resolved_file, model, map_key=_model_key, strict=strict
-            )
-            print("✓ Loaded state dict from model.safetensors")
-
-
-            if missing_keys:
-                print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
-                if len(missing_keys) <= 5:
-                    for key in missing_keys:
-                        print(f"  - {key}")
-                else:
-                    for key in missing_keys[:5]:
-                        print(f"  - {key}")
-                    print(f"  ... and {len(missing_keys) - 5} more")
-
-            if unexpected_keys:
-                print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
-                if len(unexpected_keys) <= 5:
-                    for key in unexpected_keys:
-                        print(f"  - {key}")
-                else:
-                    for key in unexpected_keys[:5]:
-                        print(f"  - {key}")
-                    print(f"  ... and {len(unexpected_keys) - 5} more")
-
-            if not missing_keys and not unexpected_keys:
-                print("All keys loaded successfully!")
-
-        except Exception as e:
-            print(f"Warning: Could not remap state dict keys: {e}")
-
+        load_pretrained_state_dict(
+            model,
+            pretrained_name_or_path,
+            strict=strict,
+            fix_keys=lambda sd: model._fix_pytorch_state_dict_keys(sd, model.config),
+            cache_dir=kwargs.get("cache_dir"),
+            force_download=kwargs.get("force_download", False),
+            resume_download=kwargs.get("resume_download"),
+            proxies=kwargs.get("proxies"),
+            token=kwargs.get("token", kwargs.get("use_auth_token")),
+            revision=kwargs.get("revision"),
+            local_files_only=kwargs.get("local_files_only", False),
+        )
         return model
 
     def _fix_pytorch_state_dict_keys(
