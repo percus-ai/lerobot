@@ -31,7 +31,7 @@ from typing_extensions import Unpack
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.policies.utils import log_model_loading_keys
+from lerobot.policies.utils import load_safetensors_into_model, log_model_loading_keys
 from lerobot.utils.hub import HubMixin
 
 T = TypeVar("T", bound="PreTrainedPolicy")
@@ -285,14 +285,19 @@ def load_pretrained_state_dict(
     local_files_only: bool = False,
 ) -> nn.Module:
     """model.safetensors を読んで model に載せる。読めなければ例外 (未学習の重みのまま返さない)。
-    fix_keys(state_dict) でキーを直した後、"model." 接頭辞を補い、strict=False で載せてから
-    足りない / 余るキーを自分で検査する: 結合重みで片方だけ保存されているキーは許し、それ以外の
-    不足・過剰は strict=True なら RuntimeError (strict=False なら警告だけ)。
+    fix_keys(state_dict) でキーを直した後、"model." 接頭辞を補って載せてから、足りない / 余るキーを
+    自分で検査する: 結合重みで片方だけ保存されているキーは許し、それ以外の不足・過剰は strict=True
+    なら RuntimeError (strict=False なら警告だけ)。
+
+    載せ方はテンソル単位 (load_safetensors_into_model): 1 本ずつ読み、CPU 上でモデル側の dtype に
+    変換してからパラメータへ直接写す。float32 で保存した重みを bfloat16 のモデル (推論) に載せるとき、
+    重み全体を float32 で展開せず、GPU へは変換後の値だけが渡る。fix_keys は名前だけを見て
+    1 本ずつ呼ばれる (値は None)。
 
     2026-11-05: アップロード失敗で重みの無いモデルディレクトリが登録され、旧実装 (読めなければ
     警告だけ出して未学習のモデルを返す / 読み込み中の例外を握りつぶす) がそれを「読み込めた」
     ことにして推論に使われ、指令が発散した。"""
-    from safetensors.torch import load_file
+    from safetensors import safe_open
 
     print(f"Loading model from: {pretrained_name_or_path}")
     try:
@@ -319,28 +324,37 @@ def load_pretrained_state_dict(
             )
             if not resolved_file:
                 raise FileNotFoundError(f"{SAFETENSORS_SINGLE_FILE} not found in {pretrained_name_or_path}")
-        original_state_dict = load_file(resolved_file)
+        # ヘッダだけ読む (壊れたファイルはここで例外になる)
+        with safe_open(resolved_file, framework="pt", device="cpu") as f:
+            tensor_count = len(list(f.keys()))
     except Exception as e:
         raise RuntimeError(
             f"Could not load weights ({SAFETENSORS_SINGLE_FILE}) from {pretrained_name_or_path}: {e}. "
             "Refusing to return an untrained model."
         ) from e
-    print(f"✓ Loaded state dict from {SAFETENSORS_SINGLE_FILE} ({len(original_state_dict)} tensors)")
 
-    fixed_state_dict = fix_keys(original_state_dict) if fix_keys is not None else original_state_dict
-    remapped_state_dict = {}
     remap_count = 0
-    for key, value in fixed_state_dict.items():
-        if not key.startswith("model."):
-            remapped_state_dict[f"model.{key}"] = value
-            remap_count += 1
-        else:
-            remapped_state_dict[key] = value
+
+    def _model_key(name: str) -> str | None:
+        nonlocal remap_count
+        fixed = fix_keys({name: None}) if fix_keys is not None else {name: None}
+        if not fixed:
+            return None  # fix_keys が捨てたキー
+        key = next(iter(fixed))
+        if key.startswith("model."):
+            return key
+        remap_count += 1
+        return f"model.{key}"
+
+    missing_keys, unexpected_keys = load_safetensors_into_model(
+        resolved_file, model, map_key=_model_key, strict=False
+    )
+    print(f"✓ Loaded state dict from {SAFETENSORS_SINGLE_FILE} ({tensor_count} tensors)")
     if remap_count > 0:
         print(f"Remapped {remap_count} state dict keys")
 
-    missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
-    loaded_keys = [k for k in remapped_state_dict if k not in unexpected_keys]
+    missing_set = set(missing_keys)
+    loaded_keys = [k for k in model.state_dict() if k not in missing_set]
     tied = tied_missing_keys(model, missing_keys, loaded_keys)
     real_missing = [k for k in missing_keys if k not in tied]
     if tied:
